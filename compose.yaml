@@ -6,3 +6,15 @@ services:
     env_file: .env
     volumes:
       - ./data:/app/data
+    depends_on:
+      - miniapp
+  miniapp:
+    build: .
+    container_name: orbit-automator-miniapp
+    command: ["uvicorn", "miniapp.server:app", "--host", "0.0.0.0", "--port", "8080"]
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8080:8080"

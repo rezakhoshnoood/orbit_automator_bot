@@ -6,7 +6,7 @@ from datetime import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
@@ -17,6 +17,7 @@ DB_PATH = os.getenv("DATABASE_PATH", "data/bot.sqlite3")
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 TZ_NAME = os.getenv("TIMEZONE", "Asia/Tehran")
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
 
 
 def db():
@@ -53,11 +54,14 @@ def is_admin(update):
 
 
 def home_markup():
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("📣 تنظیم کانال", callback_data="channel"), InlineKeyboardButton("📝 الگوها", callback_data="templates")],
         [InlineKeyboardButton("⏰ زمان‌بندی روزانه", callback_data="schedules"), InlineKeyboardButton("📋 وضعیت", callback_data="status")],
-        [InlineKeyboardButton("ℹ️ راهنما", callback_data="help")],
-    ])
+    ]
+    if MINI_APP_URL.startswith("https://"):
+        rows.append([InlineKeyboardButton("🚀 مینی‌اپ مدیریت", web_app=WebAppInfo(url=MINI_APP_URL))])
+    rows.append([InlineKeyboardButton("ℹ️ راهنما", callback_data="help")])
+    return InlineKeyboardMarkup(rows)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -197,6 +201,25 @@ async def test_send(update, context):
         log.exception("Test send failed")
         await update.effective_message.reply_text(f"ارسال ناموفق بود: {str(e)[:250]}\nمجوز ادمین و شناسه کانال را بررسی کنید.")
 
+async def sync_schedule_jobs(context: ContextTypes.DEFAULT_TYPE):
+    """Reconcile jobs with SQLite so Mini App changes take effect without restarting the bot."""
+    with db() as c:
+        rows = c.execute("SELECT id,hhmm FROM schedules WHERE enabled=1").fetchall()
+    active = {int(row["id"]): row["hhmm"] for row in rows}
+    queue = context.job_queue
+    for job in queue.jobs():
+        if job.name and job.name.startswith("schedule-"):
+            try: sid = int(job.name.split("-", 1)[1])
+            except ValueError: continue
+            if sid not in active:
+                job.schedule_removal()
+    try: tz = ZoneInfo(TZ_NAME)
+    except ZoneInfoNotFoundError: log.error("Unknown TIMEZONE: %s", TZ_NAME); return
+    for sid, hhmm in active.items():
+        if queue.get_jobs_by_name(f"schedule-{sid}"): continue
+        h, m = map(int, hhmm.split(":"))
+        queue.run_daily(send_scheduled, time=time(h, m, tzinfo=tz), data=sid, name=f"schedule-{sid}")
+
 async def post_init(app: Application):
     await app.bot.set_my_commands([
         BotCommand("start", "شروع و نمایش منوی بات"),
@@ -205,12 +228,10 @@ async def post_init(app: Application):
         BotCommand("cancel", "لغو عملیات جاری"),
         BotCommand("help", "راهنما و فهرست فرمان‌ها"),
     ])
-    with db() as c: rows=c.execute("SELECT id,hhmm FROM schedules WHERE enabled=1").fetchall()
-    try: tz=ZoneInfo(TZ_NAME)
+    try: ZoneInfo(TZ_NAME)
     except ZoneInfoNotFoundError: raise RuntimeError(f"Unknown TIMEZONE: {TZ_NAME}")
-    for row in rows:
-        h,m=map(int,row["hhmm"].split(":"))
-        app.job_queue.run_daily(send_scheduled,time=time(h,m,tzinfo=tz),data=row["id"],name=f"schedule-{row['id']}")
+    await sync_schedule_jobs(type("JobContext", (), {"job_queue": app.job_queue})())
+    app.job_queue.run_repeating(sync_schedule_jobs, interval=30, first=30, name="schedule-sync")
 
 def main():
     if not TOKEN: raise SystemExit("BOT_TOKEN is required in .env")

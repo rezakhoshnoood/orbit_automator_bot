@@ -5,6 +5,7 @@ import sqlite3
 from datetime import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -18,6 +19,9 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 TZ_NAME = os.getenv("TIMEZONE", "Asia/Tehran")
 MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
+AI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+AI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/")
+AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 
 
 def db():
@@ -30,7 +34,10 @@ def db():
 def setup_db():
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        c.execute("CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text')")
+        template_columns = {row["name"] for row in c.execute("PRAGMA table_info(templates)")}
+        if "kind" not in template_columns:
+            c.execute("ALTER TABLE templates ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'")
         c.execute("CREATE TABLE IF NOT EXISTS targets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, chat_id TEXT NOT NULL UNIQUE)")
         c.execute("""CREATE TABLE IF NOT EXISTS schedules (
             id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL,
@@ -106,15 +113,22 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["awaiting"] = "target"
         await q.edit_message_text("شناسه کانال را ارسال کنید (مثلاً @my_channel یا -1001234567890). ابتدا ربات را در کانال ادمین کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="targets")]]))
     elif action == "templates":
-        with db() as c: rows = c.execute("SELECT id,body FROM templates ORDER BY id").fetchall()
-        text = "📝 الگوهای ذخیره‌شده:\n" + ("\n\n".join(f"#{r['id']}: {r['body'][:180]}" for r in rows) if rows else "هنوز الگویی ندارید.")
-        buttons = [[InlineKeyboardButton("➕ افزودن الگو", callback_data="add_template")]]
+        with db() as c: rows = c.execute("SELECT id,body,kind FROM templates ORDER BY id").fetchall()
+        text = "📝 متن‌ها و پرامپت‌ها:\n" + ("\n\n".join(f"#{r['id']} · {'پرامپت هوش مصنوعی' if r['kind']=='prompt' else 'متن آماده'}: {r['body'][:150]}" for r in rows) if rows else "هنوز متنی ثبت نکرده‌اید.")
+        buttons = [[InlineKeyboardButton("➕ افزودن متن/پرامپت", callback_data="add_template")]]
         buttons += [[InlineKeyboardButton(f"🗑 حذف الگوی #{r['id']}", callback_data=f"deltemplate:{r['id']}")] for r in rows]
         buttons += [[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]
         await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
     elif action == "add_template":
-        context.user_data["awaiting"] = "template"
-        await q.edit_message_text("متن کامل الگو را در یک پیام ارسال کنید. برای لغو /cancel را بزنید.")
+        await q.edit_message_text("چه چیزی می‌خواهید اضافه کنید؟",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 متن آماده برای ارسال",callback_data="add_text_template")],[InlineKeyboardButton("✨ پرامپت تولید روزانه با API",callback_data="add_prompt_template")],[InlineKeyboardButton("↩️ بازگشت",callback_data="templates")]]))
+    elif action == "add_text_template":
+        context.user_data["awaiting"] = "template_text"
+        await q.edit_message_text("متن کامل پیام را بفرستید؛ همین متن در زمان‌بندی ارسال می‌شود. /cancel برای لغو.")
+    elif action == "add_prompt_template":
+        if not AI_API_KEY:
+            await q.edit_message_text("برای پرامپت هوش مصنوعی هنوز کلید API روی میزبان تنظیم نشده است. کلید را در بخش Secrets/Environment میزبان با نام OPENAI_API_KEY ثبت کنید؛ آن را در چت نفرستید.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت",callback_data="templates")]])); return
+        context.user_data["awaiting"] = "template_prompt"
+        await q.edit_message_text("دستور تولید محتوا را بفرستید؛ مثل: یک کپشن فارسی کوتاه درباره نکته روزانه سلامت بنویس. در ساعت زمان‌بندی، مدل از روی همین دستور متن تازه می‌سازد. /cancel برای لغو.")
     elif action == "schedules":
         await show_schedules(q)
     elif action == "new_schedule":
@@ -124,10 +138,10 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("مقصد ارسال این زمان‌بندی را انتخاب کنید:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(r["title"],callback_data=f"picktarget:{r['id']}")] for r in rows]+[[InlineKeyboardButton("↩️ بازگشت",callback_data="schedules")]]))
     elif action.startswith("picktarget:"):
         context.user_data["schedule_target"] = int(action.split(":")[1])
-        with db() as c: rows=c.execute("SELECT id,body FROM templates ORDER BY id").fetchall()
+        with db() as c: rows=c.execute("SELECT id,body,kind FROM templates ORDER BY id").fetchall()
         if not rows:
-            await q.edit_message_text("ابتدا در بخش الگوها/پرامپت‌ها یک متن بسازید.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 افزودن الگو",callback_data="add_template")],[InlineKeyboardButton("↩️ بازگشت",callback_data="schedules")]])); return
-        await q.edit_message_text("الگوی پیام را انتخاب کنید:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"#{r['id']} · {r['body'][:35]}",callback_data=f"picktemplate:{r['id']}")] for r in rows]+[[InlineKeyboardButton("↩️ بازگشت",callback_data="schedules")]]))
+            await q.edit_message_text("ابتدا در بخش الگوها/پرامپت‌ها یک متن بسازید.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📝 افزودن متن/پرامپت",callback_data="add_template")],[InlineKeyboardButton("↩️ بازگشت",callback_data="schedules")]])); return
+        await q.edit_message_text("متن یا پرامپت را انتخاب کنید:",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"{'✨' if r['kind']=='prompt' else '📝'} #{r['id']} · {r['body'][:30]}",callback_data=f"picktemplate:{r['id']}")] for r in rows]+[[InlineKeyboardButton("↩️ بازگشت",callback_data="schedules")]]))
     elif action.startswith("picktemplate:"):
         context.user_data["schedule_template"] = int(action.split(":")[1])
         context.user_data["awaiting"] = "schedule_time"
@@ -155,7 +169,8 @@ async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
             targets=c.execute("SELECT COUNT(*) n FROM targets").fetchone()["n"]
             templates=c.execute("SELECT COUNT(*) n FROM templates").fetchone()["n"]
             schedules=c.execute("SELECT COUNT(*) n FROM schedules WHERE enabled=1").fetchone()["n"]
-        await q.edit_message_text(f"🎯 مقصدها: {targets}\n📝 الگوها: {templates}\n⏰ زمان‌بندی‌های فعال: {schedules}\nمنطقه زمانی: {TZ_NAME}\nمدیران مجاز: {len(ADMIN_IDS)}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
+        ai_state=f"فعال · {AI_MODEL}" if AI_API_KEY else "کلید تنظیم نشده"
+        await q.edit_message_text(f"🎯 مقصدها: {targets}\n📝 الگوها/پرامپت‌ها: {templates}\n⏰ زمان‌بندی‌های فعال: {schedules}\n🤖 تولید محتوا: {ai_state}\nمنطقه زمانی: {TZ_NAME}\nمدیران مجاز: {len(ADMIN_IDS)}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
     elif action == "help":
         await q.edit_message_text("راهنمای سریع:\n۱) مقصد گروه/کانال را در «مقصدهای ارسال» اضافه کنید.\n۲) متن آماده را در «الگوها / پرامپت‌ها» ثبت کنید.\n۳) «زمان‌بندی‌ها» را بزنید و مقصد، الگو و ساعت روزانه را انتخاب کنید.\n۴) در گروه خصوصی برای گرفتن شناسه، ربات را اضافه کنید و /chatid بزنید.\n۵) ربات باید در مقصد عضو و مجاز به ارسال باشد.\nبرای تست فوری از /test استفاده کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
 
@@ -186,12 +201,13 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.effective_message.reply_text("شناسه نامعتبر است؛ @نام‌کانال یا عدد شناسه را بفرستید."); return
         put_setting("channel_id",value.strip()); context.user_data.pop("awaiting",None)
         await update.effective_message.reply_text("کانال ذخیره شد.",reply_markup=home_markup())
-    elif mode == "template":
+    elif mode in {"template_text", "template_prompt"}:
         if not value.strip(): await update.effective_message.reply_text("متن خالی قابل ذخیره نیست."); return
-        if len(value) > 4096: await update.effective_message.reply_text("حداکثر طول هر پیام تلگرام ۴۰۹۶ نویسه است؛ متن را کوتاه‌تر کنید."); return
-        with db() as c: c.execute("INSERT INTO templates(body) VALUES(?)",(value,))
+        if mode == "template_text" and len(value) > 4096: await update.effective_message.reply_text("حداکثر طول پیام تلگرام ۴۰۹۶ نویسه است؛ متن را کوتاه‌تر کنید."); return
+        kind="prompt" if mode == "template_prompt" else "text"
+        with db() as c: c.execute("INSERT INTO templates(body,kind) VALUES(?,?)",(value,kind))
         context.user_data.pop("awaiting",None)
-        await update.effective_message.reply_text("الگو ذخیره شد.",reply_markup=home_markup())
+        await update.effective_message.reply_text("پرامپت ذخیره شد؛ هنگام ارسال روزانه متن جدید از API تولید می‌شود." if kind=="prompt" else "متن آماده ذخیره شد.",reply_markup=home_markup())
     elif mode == "schedule_time":
         try:
             hh,mm=map(int,value.split(":")); t=time(hh,mm)
@@ -228,13 +244,49 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel(update, context):
     context.user_data.clear(); await update.effective_message.reply_text("لغو شد.",reply_markup=home_markup())
 
+async def generate_post(prompt: str) -> str:
+    if not AI_API_KEY:
+        raise RuntimeError("کلید OPENAI_API_KEY روی میزبان تنظیم نشده است.")
+    url = AI_BASE_URL if AI_BASE_URL.endswith("/chat/completions") else f"{AI_BASE_URL}/chat/completions"
+    payload = {
+        "model": AI_MODEL,
+        "messages": [
+            {"role": "system", "content": "از دستور کاربر یک پیام آماده انتشار بساز. به همان زبان دستور پاسخ بده و فقط متن نهایی پیام را برگردان؛ توضیح اضافه نده. متن را زیر 3500 نویسه نگه دار."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.8,
+        "max_tokens": 1400,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(url, headers={"Authorization": f"Bearer {AI_API_KEY}"}, json=payload)
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+        log.error("AI content generation failed (%s)", type(exc).__name__)
+        raise RuntimeError("تولید محتوا از API ناموفق بود؛ نشانی، مدل و کلید API را بررسی کنید.") from None
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("API خروجی متنی خالی برگرداند.")
+    content = content.strip()
+    if len(content) > 4096:
+        raise RuntimeError("متن تولیدشده از سقف ۴۰۹۶ نویسه تلگرام بلندتر است.")
+    return content
+
 async def send_scheduled(context: ContextTypes.DEFAULT_TYPE):
     sid=context.job.data
     with db() as c:
-        row=c.execute("SELECT s.enabled,t.body,COALESCE(g.chat_id,?) AS chat_id FROM schedules s JOIN templates t ON t.id=s.template_id LEFT JOIN targets g ON g.id=s.target_id WHERE s.id=?",(setting("channel_id"),sid)).fetchone()
+        row=c.execute("SELECT s.enabled,t.body,t.kind,COALESCE(g.chat_id,?) AS chat_id FROM schedules s JOIN templates t ON t.id=s.template_id LEFT JOIN targets g ON g.id=s.target_id WHERE s.id=?",(setting("channel_id"),sid)).fetchone()
     if row and row["enabled"] and row["chat_id"]:
-        try: await context.bot.send_message(chat_id=row["chat_id"],text=row["body"])
-        except Exception: log.exception("Scheduled delivery failed for schedule %s",sid)
+        try:
+            text = await generate_post(row["body"]) if row["kind"] == "prompt" else row["body"]
+            await context.bot.send_message(chat_id=row["chat_id"],text=text)
+        except Exception:
+            log.exception("Scheduled delivery failed for schedule %s",sid)
+            for admin_id in ADMIN_IDS:
+                try:
+                    await context.bot.send_message(chat_id=admin_id,text=f"⚠️ ارسال زمان‌بندی #{sid} ناموفق بود. تنظیم کلید/مدل API، دسترسی بات به مقصد و گزارش سرویس میزبانی را بررسی کنید.")
+                except Exception:
+                    log.warning("Could not notify admin about failed schedule %s", sid)
 
 async def chat_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -246,11 +298,12 @@ async def test_send(update, context):
     if not is_admin(update): return
     with db() as c:
         target=c.execute("SELECT chat_id FROM targets ORDER BY id LIMIT 1").fetchone()
-        row=c.execute("SELECT body FROM templates ORDER BY id LIMIT 1").fetchone()
+        row=c.execute("SELECT body,kind FROM templates ORDER BY id LIMIT 1").fetchone()
     if not target: await update.effective_message.reply_text("ابتدا از منوی مقصدها گروه یا کانال اضافه کنید."); return
     if not row: await update.effective_message.reply_text("ابتدا یک الگو بسازید."); return
     try:
-        await context.bot.send_message(chat_id=target["chat_id"],text=row["body"])
+        text=await generate_post(row["body"]) if row["kind"] == "prompt" else row["body"]
+        await context.bot.send_message(chat_id=target["chat_id"],text=text)
         await update.effective_message.reply_text("✅ پیام آزمایشی ارسال شد.")
     except Exception as e:
         log.exception("Test send failed")

@@ -1,0 +1,204 @@
+"""Telegram channel daily-post scheduler. Configure secrets in .env; never commit tokens."""
+import logging
+import os
+import sqlite3
+from datetime import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from dotenv import load_dotenv
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger(__name__)
+DB_PATH = os.getenv("DATABASE_PATH", "data/bot.sqlite3")
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+TZ_NAME = os.getenv("TIMEZONE", "Asia/Tehran")
+
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def setup_db():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS templates (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)")
+        c.execute("""CREATE TABLE IF NOT EXISTS schedules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER NOT NULL,
+            hhmm TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            FOREIGN KEY(template_id) REFERENCES templates(id) ON DELETE CASCADE)""")
+        c.execute("PRAGMA foreign_keys=ON")
+
+
+def setting(key, default=""):
+    with db() as c:
+        row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def put_setting(key, value):
+    with db() as c:
+        c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def is_admin(update):
+    return bool(update.effective_user and update.effective_user.id in ADMIN_IDS)
+
+
+def home_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📣 تنظیم کانال", callback_data="channel"), InlineKeyboardButton("📝 الگوها", callback_data="templates")],
+        [InlineKeyboardButton("⏰ زمان‌بندی روزانه", callback_data="schedules"), InlineKeyboardButton("📋 وضعیت", callback_data="status")],
+        [InlineKeyboardButton("ℹ️ راهنما", callback_data="help")],
+    ])
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        await update.effective_message.reply_text("این ربات خصوصی است و فقط مدیران مجاز می‌توانند از آن استفاده کنند.")
+        return
+    await update.effective_message.reply_text("سلام! از منوی زیر برای مدیریت انتشار روزانه کانال استفاده کنید.", reply_markup=home_markup())
+
+async def menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(update):
+        await q.edit_message_text("دسترسی مجاز نیست.")
+        return
+    action = q.data
+    if action == "home":
+        await q.edit_message_text("منوی مدیریت:", reply_markup=home_markup())
+    elif action == "channel":
+        await q.edit_message_text("شناسه کانال را ارسال کنید (مثلاً @my_channel یا -1001234567890). ابتدا ربات را در کانال ادمین کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
+        context.user_data["awaiting"] = "channel"
+    elif action == "templates":
+        with db() as c: rows = c.execute("SELECT id,body FROM templates ORDER BY id").fetchall()
+        text = "📝 الگوهای ذخیره‌شده:\n" + ("\n\n".join(f"#{r['id']}: {r['body'][:180]}" for r in rows) if rows else "هنوز الگویی ندارید.")
+        buttons = [[InlineKeyboardButton("➕ افزودن الگو", callback_data="add_template")]]
+        buttons += [[InlineKeyboardButton(f"🗑 حذف الگوی #{r['id']}", callback_data=f"deltemplate:{r['id']}")] for r in rows]
+        buttons += [[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]
+        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+    elif action == "add_template":
+        context.user_data["awaiting"] = "template"
+        await q.edit_message_text("متن کامل الگو را در یک پیام ارسال کنید. برای لغو /cancel را بزنید.")
+    elif action == "schedules":
+        with db() as c:
+            rows = c.execute("SELECT s.id,s.hhmm,s.enabled,t.body FROM schedules s JOIN templates t ON t.id=s.template_id ORDER BY s.hhmm").fetchall()
+            templates = c.execute("SELECT id FROM templates ORDER BY id").fetchall()
+        body = "\n".join(f"#{r['id']} · {r['hhmm']} · {'فعال' if r['enabled'] else 'متوقف'} · {r['body'][:50]}" for r in rows) or "زمان‌بندی‌ای ثبت نشده است."
+        buttons = [[InlineKeyboardButton("➕ زمان‌بندی جدید", callback_data="new_schedule")]]
+        buttons += [[InlineKeyboardButton(("⏸ " if r['enabled'] else "▶️ ")+f"#{r['id']}", callback_data=f"toggle:{r['id']}"), InlineKeyboardButton("🗑", callback_data=f"delschedule:{r['id']}")] for r in rows]
+        buttons += [[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]
+        await q.edit_message_text(f"⏰ زمان‌بندی‌ها (منطقه زمانی {TZ_NAME}):\n{body}", reply_markup=InlineKeyboardMarkup(buttons))
+    elif action == "new_schedule":
+        with db() as c: rows = c.execute("SELECT id,body FROM templates ORDER BY id").fetchall()
+        if not rows:
+            await q.edit_message_text("ابتدا در بخش الگوها یک متن بسازید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("الگوها", callback_data="templates")]])); return
+        await q.edit_message_text("الگوی موردنظر را انتخاب کنید:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(f"#{r['id']} · {r['body'][:35]}", callback_data=f"picktemplate:{r['id']}")] for r in rows] + [[InlineKeyboardButton("↩️ بازگشت", callback_data="schedules")]]))
+    elif action.startswith("picktemplate:"):
+        context.user_data["schedule_template"] = int(action.split(":")[1])
+        context.user_data["awaiting"] = "schedule_time"
+        await q.edit_message_text("ساعت ارسال را به شکل 24 ساعته HH:MM بفرستید؛ مثلاً 09:30.")
+    elif action.startswith("deltemplate:"):
+        tid = int(action.split(":")[1])
+        with db() as c:
+            c.execute("DELETE FROM schedules WHERE template_id=?", (tid,)); c.execute("DELETE FROM templates WHERE id=?", (tid,))
+        await q.edit_message_text("الگو و زمان‌بندی‌های مرتبط حذف شدند.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("الگوها", callback_data="templates")], [InlineKeyboardButton("🏠 منوی اصلی", callback_data="home")]]))
+    elif action.startswith("toggle:"):
+        sid = int(action.split(":")[1])
+        with db() as c: c.execute("UPDATE schedules SET enabled=1-enabled WHERE id=?", (sid,))
+        await show_schedules(q)
+    elif action.startswith("delschedule:"):
+        with db() as c: c.execute("DELETE FROM schedules WHERE id=?", (int(action.split(":")[1]),))
+        await show_schedules(q)
+    elif action == "status":
+        await q.edit_message_text(f"کانال: {setting('channel_id') or 'تنظیم نشده'}\nمنطقه زمانی: {TZ_NAME}\nمدیران مجاز: {len(ADMIN_IDS)}\n\nبرای ارسال، ربات باید در کانال ادمین و دارای مجوز ارسال پیام باشد.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
+    elif action == "help":
+        await q.edit_message_text("راهنمای سریع:\n۱) ربات را در کانال ادمین کنید و مجوز ارسال پیام بدهید.\n۲) شناسه یا @نام کانال را در تنظیم کانال ثبت کنید.\n۳) الگو بسازید و برایش ساعت روزانه تعیین کنید.\n۴) ساعت‌ها با منطقه زمانی TIMEZONE در فایل .env تفسیر می‌شوند.\nبرای ارسال فوری از /test استفاده کنید.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ بازگشت", callback_data="home")]]))
+
+async def show_schedules(q):
+    with db() as c: rows=c.execute("SELECT s.id,s.hhmm,s.enabled,t.body FROM schedules s JOIN templates t ON t.id=s.template_id ORDER BY s.hhmm").fetchall()
+    txt="⏰ زمان‌بندی‌ها:\n" + ("\n".join(f"#{r['id']} · {r['hhmm']} · {'فعال' if r['enabled'] else 'متوقف'} · {r['body'][:45]}" for r in rows) or "خالی")
+    kb=[[InlineKeyboardButton(("⏸ " if r['enabled'] else "▶️ ")+f"#{r['id']}",callback_data=f"toggle:{r['id']}"),InlineKeyboardButton("🗑",callback_data=f"delschedule:{r['id']}")] for r in rows]
+    kb += [[InlineKeyboardButton("➕ جدید",callback_data="new_schedule")],[InlineKeyboardButton("↩️ بازگشت",callback_data="home")]]
+    await q.edit_message_text(txt,reply_markup=InlineKeyboardMarkup(kb))
+
+async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update): return
+    mode=context.user_data.get("awaiting")
+    if not mode: return
+    value=update.effective_message.text or ""
+    if mode == "channel":
+        if not value.startswith("@") and not value.lstrip("-").isdigit():
+            await update.effective_message.reply_text("شناسه نامعتبر است؛ @نام‌کانال یا عدد شناسه را بفرستید."); return
+        put_setting("channel_id",value.strip()); context.user_data.pop("awaiting",None)
+        await update.effective_message.reply_text("کانال ذخیره شد. دسترسی ارسال را با /test بررسی کنید.",reply_markup=home_markup())
+    elif mode == "template":
+        if not value.strip(): await update.effective_message.reply_text("متن خالی قابل ذخیره نیست."); return
+        with db() as c: c.execute("INSERT INTO templates(body) VALUES(?)",(value,))
+        context.user_data.pop("awaiting",None)
+        await update.effective_message.reply_text("الگو ذخیره شد.",reply_markup=home_markup())
+    elif mode == "schedule_time":
+        try:
+            hh,mm=map(int,value.split(":")); t=time(hh,mm)
+        except (ValueError,TypeError):
+            await update.effective_message.reply_text("فرمت ساعت باید HH:MM باشد؛ مثلاً 09:30."); return
+        tid=context.user_data.get("schedule_template")
+        with db() as c:
+            cur=c.execute("INSERT INTO schedules(template_id,hhmm) VALUES(?,?)",(tid,t.strftime("%H:%M")))
+            sid=cur.lastrowid
+        tz=ZoneInfo(TZ_NAME)
+        context.job_queue.run_daily(send_scheduled,time=time(t.hour,t.minute,tzinfo=tz),data=sid,name=f"schedule-{sid}")
+        context.user_data.pop("awaiting",None); context.user_data.pop("schedule_template",None)
+        await update.effective_message.reply_text(f"زمان‌بندی روزانه برای {t.strftime('%H:%M')} ثبت شد.",reply_markup=home_markup())
+
+async def cancel(update, context):
+    context.user_data.clear(); await update.effective_message.reply_text("لغو شد.",reply_markup=home_markup())
+
+async def send_scheduled(context: ContextTypes.DEFAULT_TYPE):
+    sid=context.job.data
+    with db() as c:
+        row=c.execute("SELECT s.enabled,t.body FROM schedules s JOIN templates t ON t.id=s.template_id WHERE s.id=?",(sid,)).fetchone()
+    channel=setting("channel_id")
+    if row and row["enabled"] and channel:
+        try: await context.bot.send_message(chat_id=channel,text=row["body"])
+        except Exception: log.exception("Scheduled delivery failed for schedule %s",sid)
+
+async def test_send(update, context):
+    if not is_admin(update): return
+    channel=setting("channel_id")
+    if not channel: await update.effective_message.reply_text("ابتدا کانال را در منو تنظیم کنید."); return
+    with db() as c: row=c.execute("SELECT body FROM templates ORDER BY id LIMIT 1").fetchone()
+    if not row: await update.effective_message.reply_text("ابتدا یک الگو بسازید."); return
+    try:
+        await context.bot.send_message(chat_id=channel,text=row["body"])
+        await update.effective_message.reply_text("✅ پیام آزمایشی ارسال شد.")
+    except Exception as e:
+        log.exception("Test send failed")
+        await update.effective_message.reply_text(f"ارسال ناموفق بود: {str(e)[:250]}\nمجوز ادمین و شناسه کانال را بررسی کنید.")
+
+async def post_init(app: Application):
+    with db() as c: rows=c.execute("SELECT id,hhmm FROM schedules WHERE enabled=1").fetchall()
+    try: tz=ZoneInfo(TZ_NAME)
+    except ZoneInfoNotFoundError: raise RuntimeError(f"Unknown TIMEZONE: {TZ_NAME}")
+    for row in rows:
+        h,m=map(int,row["hhmm"].split(":"))
+        app.job_queue.run_daily(send_scheduled,time=time(h,m,tzinfo=tz),data=row["id"],name=f"schedule-{row['id']}")
+
+def main():
+    if not TOKEN: raise SystemExit("BOT_TOKEN is required in .env")
+    if not ADMIN_IDS: raise SystemExit("Set ADMIN_IDS to your Telegram numeric user ID(s) in .env")
+    setup_db()
+    app=Application.builder().token(TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler("start",start)); app.add_handler(CommandHandler("menu",start))
+    app.add_handler(CommandHandler("cancel",cancel)); app.add_handler(CommandHandler("test",test_send))
+    app.add_handler(CallbackQueryHandler(menu)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_input))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__": main()

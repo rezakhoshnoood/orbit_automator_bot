@@ -1,0 +1,8 @@
+services:
+  telegram-bot:
+    build: .
+    container_name: orbit-automator-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
